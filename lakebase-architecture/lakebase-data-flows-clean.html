@@ -1,0 +1,791 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Postgres, Re-architected: Lakebase Explained</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script>
+  (function(){ let t; try { t = localStorage.getItem('lb-theme'); } catch (e) {}
+    document.documentElement.dataset.theme = t || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'); })();
+</script>
+<style>
+  :root{
+    --lava:#FF3621;--navy:#0B2026;
+    --font:"DM Sans",ui-sans-serif,system-ui,-apple-system,sans-serif;
+    --font-mono:"DM Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+    --dur-instant:100ms;--dur-state:250ms;--dur-layout:400ms;
+    --ease-quart:cubic-bezier(.25,1,.5,1);
+    /* six flow meanings */
+    --c-q:#0B2026;--c-wal:#FF3621;--c-page:#2272B4;--c-persist:#E89A00;--c-lake:#7A4FD6;--c-dr:#00A972;
+    --page:#EEEDE9;--stage:#F9F7F4;--surface:#FFFFFF;--surface-2:#EEEDE9;--node:#F9F7F4;
+    --ink:#0B2026;--muted:#4A5568;--faint:#6B7280;--line:#C4CCD6;--line-soft:#DDE1E6;
+    --pg:#0B2026;--pg-sub:#CBD5E0;--pg-idle:#A0AEC0;
+    --stage-shadow:0 10px 40px rgba(11,32,38,.18);
+    color-scheme:light;
+  }
+  :root[data-theme="dark"]{
+    --c-q:#F9F7F4;
+    --page:#071A1F;--stage:#0B2026;--surface:#143D4A;--surface-2:#10313B;--node:#0B2026;
+    --ink:#FFFFFF;--muted:#CBD5E0;--faint:#A0AEC0;--line:#4A5568;--line-soft:#1B5162;
+    --pg:#003159;--pg-sub:#A0C4D9;--pg-idle:#4A5568;
+    --stage-shadow:0 0 0 1px #1B5162;
+    color-scheme:dark;
+  }
+  html,body{margin:0;height:100%;background:var(--page);font-family:var(--font);overflow:hidden}
+  #stage{position:absolute;left:50%;top:50%;width:1280px;height:880px;background:var(--stage);box-shadow:var(--stage-shadow);border-radius:6px;overflow:hidden}
+  svg{position:absolute;inset:0;width:1280px;height:880px}
+  svg text{font-family:var(--font)}
+  .title{font-size:28px;font-weight:700;fill:var(--ink)}
+
+  /* bands: one level of grouping */
+  .band{fill:var(--surface);stroke:var(--line-soft);stroke-width:1.5;transition:opacity var(--dur-layout) var(--ease-quart)}
+  .bandlbl{font-size:12px;font-weight:700;letter-spacing:.14em;fill:var(--muted)}
+  .grouplbl{font-size:12px;font-weight:500;fill:var(--muted)}
+  .zone{transition:opacity var(--dur-layout) var(--ease-quart)}
+  .zone:not(.shown){opacity:.35}
+
+  /* nodes */
+  .node{transition:opacity var(--dur-layout) var(--ease-quart)}
+  .node rect{fill:var(--node);stroke:var(--line);stroke-width:1.2;transition:fill var(--dur-state) var(--ease-quart),stroke var(--dur-state) var(--ease-quart)}
+  .node text{text-anchor:middle;fill:var(--ink)}
+  .node .t{font-size:13px;font-weight:700}
+  .node .s{font-size:12px;fill:var(--muted)}
+  .node .m{font-family:var(--font-mono);font-size:12px;fill:var(--muted)}
+  .node.seg rect{stroke-dasharray:4 3}
+  .node.planned rect{stroke-dasharray:2 4;fill:none}
+  .node.planned text{font-style:italic}
+  .node.planned .t{fill:var(--muted)}
+  .node.pg rect{fill:var(--pg);stroke:none}
+  .node.pg .t{fill:#fff;font-size:17px}
+  .node.pg .s{fill:var(--pg-sub);font-size:12.5px}
+  .node.pg.idle rect{fill:var(--node);stroke:var(--line);stroke-width:1.5;stroke-dasharray:5 4}
+  .node.pg.idle:not(.active) .t{fill:var(--ink)}
+  .node.pg.idle:not(.active) .s{fill:var(--muted)}
+  .node.pg.idle.active rect{fill:var(--pg);stroke:none}
+  .node{--fc:var(--lava)}
+  .node.flash rect{fill:color-mix(in srgb,var(--fc) 16%,var(--node));stroke:var(--fc);stroke-dasharray:none}
+  .node.pg.flash rect{fill:color-mix(in srgb,var(--fc) 25%,var(--pg))}
+  .node.dim{opacity:.32!important}
+  .node.pg.down rect:not(.hl-bg){fill:var(--pg-idle)!important}
+  /* read replicas drawn as three compact chips; asleep = scaled to zero */
+  .node.pg.chip .s{fill:#fff;font-size:12px;font-weight:700}
+  .node.pg.asleep rect:not(.hl-bg){fill:var(--pg-idle)!important}
+  .node.later{opacity:0!important}
+  /* AZ outage in the failover simulation */
+  .node.outage rect:not(.hl-bg){fill:color-mix(in srgb,#FF3621 22%,var(--node))!important;stroke:#FF3621!important;stroke-width:2!important;stroke-dasharray:6 4!important}
+  .node.pg.outage rect:not(.hl-bg){fill:color-mix(in srgb,#FF3621 35%,var(--pg-idle))!important}
+  .shake{animation:shake .5s var(--ease-quart)}
+  @keyframes shake{0%,100%{transform:none}20%{transform:translateX(-5px)}40%{transform:translateX(5px)}60%{transform:translateX(-3px)}80%{transform:translateX(3px)}}
+  /* highlight pill: replaces a node's subtitle for a moment, so it never covers anything else */
+  .hl-bg{display:none}
+  .node text.hl{fill:#fff!important;font-family:var(--font);font-weight:700;font-style:normal}
+
+  /* flows: only the active ones are drawn */
+  .flow{fill:none;stroke-width:2.5;opacity:0;transition:opacity var(--dur-state) var(--ease-quart)}
+  .flow.on{opacity:1}
+  .flow.q{stroke:var(--c-q);marker-end:url(#ah-q)}
+  .flow.wal{stroke:var(--c-wal);marker-end:url(#ah-wal)}
+  .flow.ack{stroke:var(--c-wal);stroke-dasharray:5 4;marker-end:url(#ah-wal)}
+  .flow.page{stroke:var(--c-page);marker-end:url(#ah-page)}
+  .flow.persist{stroke:var(--c-persist);marker-end:url(#ah-persist)}
+  .flow.lake{stroke:var(--c-lake);marker-end:url(#ah-lake)}
+  .flow.dr{stroke:var(--c-dr);marker-end:url(#ah-dr)}
+  .flow.gone{opacity:0!important}
+  .m-q{fill:var(--c-q)}
+
+  /* phased reveal: content appears in its reserved spot, nothing moves or shrinks */
+  .reveal{opacity:0;transition:opacity var(--dur-layout) var(--ease-quart);pointer-events:none}
+  .reveal.shown{opacity:1}
+  .reveal:not(.shown){opacity:0!important}
+  #core.down{opacity:.32;transition:opacity var(--dur-layout) var(--ease-quart)}
+  .stopped{opacity:.32!important}
+
+  /* caption: the single place for what is happening right now */
+  #caption rect{fill:var(--surface);stroke:var(--line-soft);stroke-width:1.5}
+  #capdot{transition:fill var(--dur-state) var(--ease-quart)}
+  #captext{font-size:15px;font-weight:500;fill:var(--ink)}
+  #captext.enter{animation:rise var(--dur-state) var(--ease-quart) both}
+  #packets [stroke]{stroke:var(--surface)}
+  .foot{font-size:11px;fill:var(--faint)}
+
+  /* panel */
+  #panel{position:absolute;left:1010px;top:64px;width:240px;height:712px;background:var(--surface);border:1.5px solid var(--line-soft);border-radius:14px;padding:16px 16px 12px;box-sizing:border-box;color:var(--ink);display:flex;flex-direction:column}
+  #panel .k{font-size:11px;letter-spacing:.12em;font-weight:700;color:var(--muted)}
+  #panel h3{margin:8px 0 8px;font-size:19px;line-height:1.2}
+  #panel p{margin:0 0 10px;font-size:14px;line-height:1.45;color:var(--muted)}
+  #src{font-size:12px;color:var(--faint);margin-bottom:12px}
+  #src summary{cursor:pointer;list-style:none}
+  #src summary::before{content:"ⓘ ";}
+  #src ul{margin:6px 0 0;padding-left:16px;font-style:italic}
+  .enter{animation:rise var(--dur-state) var(--ease-quart) both}
+  @keyframes rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+  #nav{margin-top:auto;border-top:1px solid var(--line-soft);padding-top:10px}
+  #phases{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:10px}
+  #phases button{font:700 11px var(--font);border:1.5px solid var(--line);background:var(--surface);color:var(--muted);border-radius:999px;padding:3px 9px;cursor:pointer}
+  #phases button.cur{background:var(--lava);border-color:var(--lava);color:#fff}
+  #phname{font-size:11px;letter-spacing:.12em;font-weight:700;color:var(--faint);text-transform:uppercase;margin-bottom:4px}
+  #steps{list-style:none;margin:0;padding:0}
+  #steps li{font-size:13px;padding:4px 6px;border-radius:6px;cursor:pointer;color:var(--muted);display:flex;gap:8px;line-height:1.3}
+  #steps li:hover{background:var(--surface-2)}
+  #steps li b{color:var(--faint);width:18px;flex:none}
+  #steps li.cur{background:color-mix(in srgb,var(--lava) 10%,var(--surface));color:var(--ink);font-weight:700}
+  #steps li.cur b{color:var(--lava)}
+
+  /* controls */
+  #controls{position:absolute;left:40px;top:828px;display:flex;gap:8px;align-items:center}
+  #controls button,#controls select{font:500 12.5px var(--font);border:1.5px solid var(--line);background:var(--surface);color:var(--ink);border-radius:8px;padding:6px 12px;cursor:pointer}
+  #controls button:hover,#controls select:hover{border-color:var(--ink)}
+  #controls button:focus-visible,#controls select:focus-visible,#phases button:focus-visible{outline:2px solid var(--lava);outline-offset:2px}
+  #controls #play{background:var(--ink);color:var(--stage);border-color:var(--ink);min-width:84px}
+  #legend{display:flex;gap:12px;margin-left:10px;font-size:12.5px;color:var(--muted)}
+  #legend span::before{content:"";display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px;vertical-align:-1px;background:var(--c)}
+  #bar{position:absolute;left:0;top:0;height:4px;width:100%;background:var(--lava);transform:scaleX(0);transform-origin:0 0}
+  @media (prefers-reduced-motion: reduce){
+    *,*::before,*::after{animation-duration:.01ms!important;animation-delay:0ms!important;transition-duration:.01ms!important}
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+<div id="bar"></div>
+<svg id="svg" viewBox="0 0 1280 880" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="ah-q" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="m-q"/></marker>
+    <marker id="ah-wal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#FF3621"/></marker>
+    <marker id="ah-page" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2272B4"/></marker>
+    <marker id="ah-persist" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#E89A00"/></marker>
+    <marker id="ah-lake" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7A4FD6"/></marker>
+    <marker id="ah-dr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#00A972"/></marker>
+  </defs>
+
+  <!-- Header: title only; the panel carries the step title -->
+  <g transform="translate(40,10) scale(1.9)" aria-label="Databricks">
+    <path d="M13.7194 6.60746L7.25506 10.338L0.332928 6.35214L0 6.53654L0 9.43016L7.25506 13.6004L13.7194 9.88406V11.416L7.25506 15.1465L0.332928 11.1607L0 11.3451L0 11.8415L7.25506 16.0117L14.4962 11.8415V8.94789L14.1633 8.76349L7.25506 12.7351L0.776832 9.01881L0.776832 7.4869L7.25506 11.2032L14.4962 7.033V4.18193L14.1356 3.96917L7.25506 7.92661L1.10976 4.40888L7.25506 0.876967L12.3045 3.78477L12.7484 3.52945V3.17484L7.25506 0.0117187L0 4.18193L0 4.63583L7.25506 8.80605L13.7194 5.07555V6.60746Z" fill="#FF3621"/>
+  </g>
+  <text x="84" y="38" class="title">Postgres, Re-architected: Lakebase Explained</text>
+
+  <!-- ============ CORE (left column, x 40-650) ============ -->
+  <g id="core">
+    <!-- Clients -->
+    <g id="cli-tools" class="node"><rect x="40" y="56" width="190" height="40" rx="8"/><text x="135" y="73" class="t">SQL tools</text><text x="135" y="89" class="s">pgAdmin · psql · DBeaver</text></g>
+    <g id="cli-api" class="node"><rect x="240" y="56" width="160" height="40" rx="8"/><text x="320" y="73" class="t">Data API</text><text x="320" y="89" class="s">PostgREST over HTTPS</text></g>
+    <g id="cli-drv" class="node"><rect x="410" y="56" width="240" height="40" rx="8"/><text x="530" y="73" class="t">Drivers &amp; ORMs</text><text x="530" y="89" class="s">JDBC · psycopg · Node · Go · Rust</text></g>
+
+    <!-- Control plane: endpoints and the PgBouncer pooler -->
+    <rect x="40" y="104" width="610" height="74" rx="14" class="band"/>
+    <text x="56" y="120" class="bandlbl">CONTROL PLANE</text>
+    <g id="ep-ro" class="node reveal" data-level="2"><rect x="60" y="127" width="130" height="44" rx="8"/><text x="125" y="145" class="t">Replica endpoints</text><text x="125" y="163" class="m">one per replica</text></g>
+    <g id="ep-hro" class="node reveal" data-level="4.6"><rect x="205" y="127" width="150" height="44" rx="8"/><text x="280" y="145" class="t">HA read-only</text><text x="280" y="163" class="m">ep-&lt;id&gt;-ro</text></g>
+    <g id="ep-rw" class="node"><rect x="370" y="127" width="120" height="44" rx="8"/><text x="430" y="145" class="t">R/W endpoint</text><text x="430" y="163" class="m">ep-&lt;id&gt;</text></g>
+    <g id="pool" class="node"><rect x="500" y="127" width="140" height="44" rx="8"/><text x="570" y="145" class="t">Pooler</text><text x="570" y="163" class="s">PgBouncer · -pooler</text></g>
+
+    <!-- Compute -->
+    <rect x="40" y="184" width="610" height="112" rx="14" class="band"/>
+    <text x="56" y="203" class="bandlbl">COMPUTE</text>
+    <g id="pg2" class="node pg chip reveal" data-level="2"><rect x="60" y="212" width="130" height="22" rx="6"/><text x="125" y="227" class="s">R1 · app reads</text></g>
+    <g id="pg3" class="node pg chip reveal" data-level="2"><rect x="60" y="237" width="130" height="22" rx="6"/><text x="125" y="252" class="s">R2 · analytics</text></g>
+    <g id="pg4" class="node pg chip reveal" data-level="2"><rect x="60" y="262" width="130" height="22" rx="6"/><text x="125" y="277" class="s">R3 · Data API</text></g>
+    <g id="pg-sec" class="node pg reveal" data-level="4.5"><rect x="205" y="212" width="150" height="72" rx="12"/><text x="280" y="244" class="t">HA secondary</text><text x="280" y="266" class="s">standby · AZ-b</text></g>
+    <g id="pg1" class="node pg"><rect x="370" y="212" width="270" height="72" rx="12"/><text x="505" y="244" class="t">Primary compute</text><text x="505" y="266" class="s">Postgres · read-write · AZ-a</text></g>
+
+    <!-- Storage: pageservers + safekeepers -->
+    <rect x="40" y="304" width="610" height="144" rx="14" class="band"/>
+    <text x="56" y="323" class="bandlbl">STORAGE</text>
+    <text x="65" y="346" class="grouplbl">Pageservers ×2</text>
+    <g id="ps1" class="node"><rect x="65" y="356" width="120" height="64" rx="9"/><text x="125" y="384" class="t">pageserver-1</text><text x="125" y="402" class="s">layer cache</text></g>
+    <g id="ps2" class="node"><rect x="205" y="356" width="120" height="64" rx="9"/><text x="265" y="384" class="t">pageserver-2</text><text x="265" y="402" class="s">layer cache</text></g>
+    <g id="sk1" class="node"><rect x="380" y="356" width="80" height="64" rx="9"/><text x="420" y="384" class="t">AZ-a</text><text x="420" y="402" class="s">safekeeper</text></g>
+    <g id="sk2" class="node"><rect x="470" y="356" width="80" height="64" rx="9"/><text x="510" y="384" class="t">AZ-b</text><text x="510" y="402" class="s">safekeeper</text></g>
+    <g id="sk3" class="node"><rect x="560" y="356" width="80" height="64" rx="9"/><text x="600" y="384" class="t">AZ-c</text><text x="600" y="402" class="s">safekeeper</text></g>
+    <text x="380" y="439" class="grouplbl">Safekeepers ×3</text>
+
+    <!-- Object storage -->
+    <rect x="40" y="466" width="610" height="114" rx="14" class="band"/>
+    <g id="os-layers" class="node seg"><rect x="60" y="482" width="130" height="64" rx="8"/><text x="125" y="509" class="t">Layer files</text><text x="125" y="527" class="s">pages + WAL deltas</text></g>
+    <g id="os-parquet" class="node planned"><rect x="200" y="482" width="130" height="64" rx="8"/><text x="265" y="509" class="t">Open format</text><text x="265" y="527" class="s">planned</text></g>
+    <g id="os-wal" class="node seg"><rect x="380" y="482" width="260" height="64" rx="8"/><text x="510" y="509" class="t">WAL archive</text><text x="510" y="527" class="s">history for PITR &amp; branching</text></g>
+    <text x="56" y="571" class="bandlbl">OBJECT STORAGE</text>
+  </g>
+
+  <!-- ============ LAKEHOUSE column (x 670-990): synced tables + CDF ============ -->
+  <g class="zone" data-level="3"><rect x="670" y="124" width="320" height="456" rx="14" class="band"/>
+    <text x="686" y="143" class="bandlbl">LAKEHOUSE · UNITY CATALOG</text></g>
+  <g id="lh-sync" class="reveal" data-level="3">
+    <g id="uc-src" class="node"><rect x="690" y="152" width="280" height="44" rx="8"/><text x="830" y="170" class="t">analytics.gold.user_profiles</text><text x="830" y="188" class="s">UC table · Delta, Iceberg or view</text></g>
+    <g id="pipe" class="node"><rect x="690" y="220" width="280" height="44" rx="8"/><text x="830" y="238" class="t">Synced table pipeline</text><text x="830" y="256" class="s">snapshot · triggered · continuous</text></g>
+  </g>
+  <g id="lh-cdf" class="reveal" data-level="4">
+    <g id="cdf" class="node"><rect x="690" y="366" width="280" height="44" rx="8"/><text x="830" y="384" class="t">Lakebase CDF</text><text x="830" y="402" class="s">changes read from the WAL</text></g>
+    <g id="hist" class="node"><rect x="690" y="482" width="280" height="64" rx="8"/><text x="830" y="508" class="t">lb_orders_history</text><text x="830" y="526" class="s">UC managed Delta · change history</text></g>
+  </g>
+
+  <!-- ============ Secondary region (left, below core) ============ -->
+  <g class="zone" data-level="5"><rect x="40" y="596" width="610" height="124" rx="14" class="band"/>
+    <text x="56" y="615" class="bandlbl">SECONDARY REGION · MANAGED DR</text></g>
+  <g id="dr" class="reveal" data-level="5">
+    <g id="sec-pg" class="node pg idle"><rect x="60" y="628" width="240" height="78" rx="12"/><text x="180" y="662" class="t">Secondary compute</text><text x="180" y="684" class="s" id="sec-pg-sub">idle until failover</text></g>
+    <g id="sec-data" class="node seg"><rect x="340" y="628" width="300" height="78" rx="8"/><text x="490" y="656" class="t">Replicated storage</text><text x="490" y="674" class="s">committed data, incl. synced tables</text><text x="490" y="692" class="s">behind primary by the replication lag</text></g>
+  </g>
+
+  <!-- ============ Lakehouse//RT (right, below lakehouse) ============ -->
+  <g class="zone" data-level="6"><rect x="670" y="596" width="320" height="124" rx="14" class="band"/>
+    <text x="686" y="615" class="bandlbl">LAKEHOUSE//RT</text></g>
+  <g id="lh-rt" class="reveal" data-level="6">
+    <g id="rt" class="node"><rect x="690" y="624" width="280" height="44" rx="8"/><text x="830" y="642" class="t">Lakehouse//RT engine</text><text x="830" y="660" class="s">read-only analytics · own compute</text></g>
+    <g id="rt-dash" class="node"><rect x="690" y="684" width="280" height="28" rx="8"/><text x="830" y="703" class="s">Live dashboards &amp; apps</text></g>
+  </g>
+
+  <!-- ============ Flows (drawn only while active). data-from/to drive node focus. ============ -->
+  <g id="flows">
+    <path id="p-cli-1" class="flow q" data-from="cli-tools" data-to="ep-rw" d="M 215 96 L 400 124"/>
+    <path id="p-cli-2" class="flow q" data-from="cli-drv" data-to="pool" d="M 560 96 L 570 124"/>
+    <path id="p-cli-3" class="flow q" data-from="cli-api" data-to="ep-rw" d="M 370 96 L 440 124"/>
+    <path id="p-ep-rw" class="flow q" data-from="ep-rw" data-to="pg1" d="M 430 171 L 430 209"/>
+    <path id="p-pool" class="flow q" data-from="pool" data-to="pg1" d="M 570 171 L 570 209"/>
+    <g class="reveal" data-level="2">
+      <path id="p-cli-ro" class="flow q" data-from="cli-tools" data-to="ep-ro" d="M 200 96 L 186 124"/>
+      <path id="p-api-ro" class="flow q" data-from="cli-api" data-to="ep-ro" d="M 258 96 L 190 124"/>
+      <path id="p-ep-r1" class="flow q" data-from="ep-ro" data-to="pg2" d="M 66 171 L 66 177 L 48 177 L 48 223 L 57 223"/>
+      <path id="p-ep-r2" class="flow q" data-from="ep-ro" data-to="pg3" d="M 66 171 L 66 177 L 48 177 L 48 248 L 57 248"/>
+      <path id="p-ep-r3" class="flow q" data-from="ep-ro" data-to="pg4" d="M 66 171 L 66 177 L 48 177 L 48 273 L 57 273"/>
+      <path id="p-pr-r1" class="flow page" data-from="ps1" data-to="pg2" d="M 182 356 L 182 300 L 197 300 L 197 223 L 193 223"/>
+      <path id="p-pr-r2" class="flow page" data-from="ps1" data-to="pg3" d="M 182 356 L 182 300 L 197 300 L 197 248 L 193 248"/>
+      <path id="p-pr-r3" class="flow page" data-from="ps1" data-to="pg4" d="M 182 356 L 182 300 L 197 300 L 197 273 L 193 273"/>
+    </g>
+    <path id="p-wal-1" class="flow wal" data-from="pg1" data-to="sk1" d="M 410 284 L 410 353"/>
+    <path id="p-wal-2" class="flow wal" data-from="pg1" data-to="sk2" d="M 510 284 L 510 353"/>
+    <path id="p-wal-3" class="flow wal" data-from="pg1" data-to="sk3" d="M 600 284 L 600 353"/>
+    <path id="p-ack" class="flow ack" data-from="sk1" data-to="pg1" d="M 445 356 L 445 287"/>
+    <path id="p-sk-ps" class="flow wal" data-from="sk1 sk2 sk3" data-to="ps1 ps2" d="M 380 388 L 328 388"/>
+    <g class="reveal" data-level="4.5">
+      <path id="p-pr-3" class="flow page" data-from="ps2" data-to="pg-sec" d="M 240 356 L 240 287"/>
+      <path id="p-ep-fo" class="flow q" data-from="ep-rw" data-to="pg-sec" d="M 410 171 C 410 192, 330 190, 330 209"/>
+      <path id="p-wal-fo" class="flow wal" data-from="pg-sec" data-to="sk1" d="M 340 284 C 340 322, 395 322, 395 353"/>
+      <path id="p-wal-b" class="flow wal" data-from="pg-sec" data-to="sk2" d="M 345 284 C 345 330, 500 318, 500 353"/>
+      <path id="p-wal-c" class="flow wal" data-from="pg-sec" data-to="sk3" d="M 352 284 C 352 345, 590 312, 590 353"/>
+      <path id="p-ack-fo" class="flow ack" data-from="sk1" data-to="pg-sec" d="M 415 356 C 415 318, 352 322, 352 287"/>
+    </g>
+    <g class="reveal" data-level="4.6">
+      <path id="p-cli-hro" class="flow q" data-from="cli-api" data-to="ep-hro" d="M 300 96 L 290 124"/>
+      <path id="p-ep-hro" class="flow q" data-from="ep-hro" data-to="pg-sec" d="M 280 171 L 280 209"/>
+    </g>
+    <path id="p-pr-1" class="flow page" data-from="ps2" data-to="pg1" d="M 290 356 C 290 318, 385 322, 385 287"/>
+    <path id="p-layers" class="flow persist" data-from="ps1" data-to="os-layers" d="M 125 420 L 125 479"/>
+    <path id="p-archive" class="flow wal" data-from="sk2" data-to="os-wal" d="M 510 420 L 510 479"/>
+    <g class="reveal" data-level="3">
+      <path id="p-sync-src" class="flow lake" data-from="uc-src" data-to="pipe" d="M 830 196 L 830 217"/>
+      <path id="p-sync" class="flow lake" data-from="pipe" data-to="pg1" d="M 690 242 L 643 242"/>
+      <path id="p-snap" class="flow lake" data-from="pipe" data-to="os-layers" d="M 700 264 L 700 276 L 660 276 L 660 457 L 150 457 L 150 479"/>
+    </g>
+    <g class="reveal" data-level="4">
+      <path id="p-cdf-1" class="flow lake" data-from="sk3" data-to="cdf" d="M 640 388 L 687 388"/>
+      <path id="p-cdf-2" class="flow lake" data-from="cdf" data-to="hist" d="M 830 410 L 830 479"/>
+    </g>
+    <g class="reveal" data-level="5">
+      <path id="p-dr" class="flow dr" data-from="os-layers os-parquet os-wal" data-to="sec-data" d="M 490 580 L 490 625"/>
+      <path id="p-sec-read" class="flow page" data-from="sec-data" data-to="sec-pg" d="M 340 667 L 303 667"/>
+    </g>
+    <g class="reveal" data-level="6">
+      <path id="p-rt-1" class="flow page" data-from="ps2" data-to="rt" d="M 300 420 L 300 457 L 655 457 L 655 588 L 830 588 L 830 621"/>
+      <path id="p-rt-2" class="flow page" data-from="rt" data-to="rt-dash" d="M 830 668 L 830 681"/>
+    </g>
+  </g>
+
+  <!-- Caption: what is happening right now -->
+  <g id="caption">
+    <rect x="40" y="736" width="950" height="44" rx="12"/>
+    <circle id="capdot" cx="64" cy="758" r="6" fill="#0B2026"/>
+    <text id="captext" x="80" y="763"></text>
+  </g>
+
+  <g id="packets"></g>
+  <text x="1250" y="872" class="foot" text-anchor="end">© 2026 Databricks Inc. — All rights reserved</text>
+</svg>
+
+<div id="panel">
+  <div class="k" id="stepk"></div>
+  <h3 id="steph"></h3>
+  <p id="stepp"></p>
+  <details id="src"><summary>Sources</summary><ul id="srclist"></ul></details>
+  <div id="nav">
+    <div id="phases"></div>
+    <div id="phname"></div>
+    <ul id="steps"></ul>
+  </div>
+</div>
+
+<div id="controls">
+  <button id="prev" title="Previous step (←)">◀ Prev</button>
+  <button id="play" title="Play / pause (space)">❚❚ Pause</button>
+  <button id="next" title="Next step (→)">Next ▶</button>
+  <select id="speed" title="Speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option></select>
+  <button id="auto" title="Auto-advance steps">Auto: on</button>
+  <button id="theme" title="Switch light / dark theme (t)">Dark</button>
+  <div id="legend"></div>
+</div>
+</div>
+
+<script>
+(function(){
+  const NS = 'http://www.w3.org/2000/svg';
+  const $ = id => document.getElementById(id);
+
+  function fit(){ const s = Math.min(innerWidth/1300, innerHeight/900); $('stage').style.transform = `translate(-50%,-50%) scale(${s})`; }
+  addEventListener('resize', fit); fit();
+
+  // ---------- simulation clock ----------
+  let simT = 0, last = performance.now(), playing = true, speed = 1, auto = true;
+  let timers = [], packets = [], stageIdx = 0, stageStart = 0, stageDur = 1, cdfBuf = 0;
+  const after = (ms, fn) => timers.push({at: simT + ms, fn});
+  const every = (ms, total, fn) => { for (let t = 0; t < total; t += ms) after(t, fn); };
+  const ease = t => 1 - Math.pow(1 - t, 4);
+  const RM = matchMedia('(prefers-reduced-motion: reduce)');
+
+  // six meanings; packet kinds map onto them
+  const KIND = {q:'q', wal:'wal', ack:'wal', page:'page', layer:'persist', pq:'persist', sync:'lake', sbatch:'lake', cdf:'lake', batch:'lake', dr:'dr', rt:'page'};
+  const COLOR = {q:'var(--c-q)', wal:'#FF3621', page:'#2272B4', persist:'#E89A00', lake:'#7A4FD6', dr:'#00A972'};
+  const LEGEND = {q:'Queries', wal:'Writes (WAL)', page:'Reads', persist:'Persist', lake:'Lakehouse', dr:'DR'};
+
+  function makeShape(kind){
+    const g = document.createElementNS(NS, 'g'), c = COLOR[KIND[kind]];
+    if (kind === 'wal' || kind === 'ack' || kind === 'cdf') {
+      const e = document.createElementNS(NS, 'circle');
+      e.setAttribute('r', kind === 'wal' ? 7 : 6); e.style.fill = c; e.setAttribute('stroke', '#fff'); e.setAttribute('stroke-width', 2); g.appendChild(e);
+    } else if (kind === 'pq') {
+      for (let i = 0; i < 3; i++) { const r = document.createElementNS(NS, 'rect');
+        r.setAttribute('x', -8 + i*5.5); r.setAttribute('y', -8); r.setAttribute('width', 4.5); r.setAttribute('height', 16); r.setAttribute('rx', 1); r.style.fill = c; g.appendChild(r); }
+    } else {
+      const big = kind === 'batch' || kind === 'sbatch';
+      const r = document.createElementNS(NS, 'rect');
+      r.setAttribute('x', big ? -11 : -8); r.setAttribute('y', big ? -8 : -6); r.setAttribute('width', big ? 22 : 16); r.setAttribute('height', big ? 16 : 12); r.setAttribute('rx', 2.5);
+      r.style.fill = c; r.setAttribute('stroke', '#fff'); r.setAttribute('stroke-width', 1.5); g.appendChild(r);
+    }
+    return g;
+  }
+  function send(pathId, kind, dur, opts = {}){
+    const path = $(pathId), el = makeShape(kind);
+    $('packets').appendChild(el);
+    const p = {path, el, len: path.getTotalLength(), start: simT, dur: RM.matches ? 1 : dur, onArrive: opts.onArrive};
+    place(p, 0); packets.push(p);
+  }
+  function place(p, t){ const pt = p.path.getPointAtLength(p.len * ease(t)); p.el.setAttribute('transform', `translate(${pt.x},${pt.y})`); }
+  function flash(id, ms = 500, k = 'wal'){ const n = $(id); n.style.setProperty('--fc', COLOR[k]); n.classList.add('flash'); after(ms, () => n.classList.remove('flash')); }
+  // Highlight pill inside a node: swaps the subtitle for a short message, auto-shrinks to fit, then restores it.
+  const PILL = {...COLOR, q:'#2B4A55'};
+  function callout(id, text, k = 'q', ms = 1600){
+    const n = $(id); if (!n) return;
+    const t = n.querySelector('text.s, text.m'); if (!t) return;
+    if (t.dataset.orig === undefined) t.dataset.orig = t.textContent;
+    let bg = n.querySelector('.hl-bg');
+    if (!bg) { bg = document.createElementNS(NS, 'rect'); bg.setAttribute('class', 'hl-bg'); t.parentNode.insertBefore(bg, t); }
+    t.textContent = text; t.classList.add('hl'); t.style.fontSize = '12px';
+    const r = n.querySelector('rect').getBBox(); let b = t.getBBox(); const maxW = r.width - 18;
+    if (b.width > maxW) { t.style.fontSize = (12 * maxW / b.width).toFixed(1) + 'px'; b = t.getBBox(); }
+    bg.setAttribute('x', b.x - 6); bg.setAttribute('y', b.y - 1.5); bg.setAttribute('width', b.width + 12);
+    bg.setAttribute('height', b.height + 3); bg.setAttribute('rx', (b.height + 3) / 2);
+    bg.style.fill = PILL[k]; bg.style.display = 'block';
+    const tok = n._tok = (n._tok || 0) + 1;
+    after(ms, () => { if (n._tok === tok) clearCallout(n); });
+  }
+  function clearCallout(n){
+    const t = n.querySelector('text.hl');
+    if (t) { t.textContent = t.dataset.orig; delete t.dataset.orig; t.classList.remove('hl'); t.style.fontSize = ''; }
+    const bg = n.querySelector('.hl-bg'); if (bg) bg.style.display = 'none';
+  }
+
+  // one caption line instead of badges scattered over the diagram
+  function say(text, k = 'q', force = false){
+    if (STAGES[stageIdx].quiet && !force) return;
+    const t = $('captext'); t.textContent = text; $('capdot').style.fill = COLOR[k];
+    t.classList.remove('enter'); void t.getBBox(); t.classList.add('enter');
+  }
+
+  function tick(){
+    timers.sort((a, b) => a.at - b.at);
+    while (timers.length && timers[0].at <= simT) timers.shift().fn();
+    for (const p of packets) {
+      const t = (simT - p.start) / p.dur;
+      if (t >= 1) { p.el.remove(); p.done = true; if (p.onArrive) p.onArrive(); continue; }
+      place(p, t);
+    }
+    packets = packets.filter(p => !p.done);
+    $('bar').style.transform = `scaleX(${Math.min(1, (simT - stageStart) / stageDur)})`;
+  }
+  function frame(now){ const dt = Math.min(now - last, 50); last = now; if (playing) { simT += dt * speed; tick(); } requestAnimationFrame(frame); }
+
+  // ---------- flow helpers ----------
+  // [client, client→endpoint path, endpoint, endpoint→compute path]: drivers go through the PgBouncer pooler
+  const CLI = [['cli-tools','p-cli-1','ep-rw','p-ep-rw'],['cli-drv','p-cli-2','pool','p-pool'],['cli-api','p-cli-3','ep-rw','p-ep-rw']];
+  function clientQuery(i, then){
+    const [cli, p1, ep, p2] = CLI[i];
+    flash(cli, 700, 'q');
+    send(p1, 'q', 450, {onArrive: () => { flash(ep, 600, 'q');
+      send(p2, 'q', 450, {onArrive: () => { flash('pg1', 500, 'q'); if (!then) callout('pg1', 'session ready', 'q', 900); else then(); }}); }});
+  }
+  // read on replica k (1..3) through its own endpoint; from SQL tools or the Data API
+  function roQuery(then, k = 1, src = 'tools'){
+    const [cli, p1] = src === 'api' ? ['cli-api', 'p-api-ro'] : ['cli-tools', 'p-cli-ro'];
+    flash(cli, 700, 'q');
+    send(p1, 'q', 450, {onArrive: () => { flash('ep-ro', 600, 'q'); callout('ep-ro', 'ep-<replica-' + k + '>', 'q', 900);
+      send('p-ep-r' + k, 'q', 500, {onArrive: () => { const n = $('pg' + (k + 1)); if (n.classList.contains('asleep')) { n.classList.remove('asleep'); callout('pg' + (k + 1), 'wakes up', 'page', 700); }
+        flash('pg' + (k + 1), 500, 'q'); if (then) then(); }}); }});
+  }
+  function commit(withAck = true){
+    say('INSERT … COMMIT: the primary streams WAL to three safekeepers', 'wal');
+    callout('pg1', 'COMMIT · needs 2 of 3 acks', 'wal', 1500);
+    let acks = 0;
+    [900, 1000, 1150].forEach((d, i) => after(i * 60, () => send('p-wal-' + (i + 1), 'wal', d, {onArrive: () => {
+      flash('sk' + (i + 1)); acks++; callout('sk' + (i + 1), acks === 1 ? 'ack 1' : acks === 2 ? 'quorum ✓' : 'late ack', 'wal', 1400);
+      if (acks === 2 && withAck) {
+        say('Quorum 2 of 3 reached: the commit is acknowledged', 'wal');
+        send('p-ack', 'ack', 700, {onArrive: () => { flash('pg1'); callout('pg1', 'Quorum 2 of 3 ✓ · commit ack', 'wal', 1500); }});
+      }
+    }})));
+  }
+  const streamWal = () => send('p-sk-ps', 'wal', 600, {onArrive: () => { const ps = Math.random() < .5 ? 'ps1' : 'ps2'; flash(ps); callout(ps, 'WAL applied', 'wal', 700); }});
+  const flushLayer = () => { callout('ps1', 'flush layer', 'persist', 600); send('p-layers', 'layer', 700, {onArrive: () => { flash('os-layers', 500, 'persist'); callout('os-layers', 'layer written ✓', 'persist', 700); }}); };
+  const archive = () => send('p-archive', 'wal', 700, {onArrive: () => { flash('os-wal'); callout('os-wal', 'WAL segment archived ✓', 'wal', 700); }});
+  function pageRead(which, q = 'SELECT …'){
+    const pg = 'pg' + which, path = which === 1 ? 'p-pr-1' : 'p-pr-r' + (which - 1), ps = which === 1 ? 'ps2' : 'ps1';
+    say(`${q} misses the buffer cache → GetPage@LSN from ${ps.replace('ps', 'pageserver-')}`, 'page');
+    callout(pg, which === 1 ? 'cache miss → GetPage@LSN' : 'cache miss', 'page', 1100);
+    after(500, () => { flash(ps, 900, 'page'); callout(ps, 'rebuild page', 'page', 1000);
+      after(600, () => send(path, 'page', 800, {onArrive: () => { flash(pg, 500, 'page'); callout(pg, which === 1 ? 'page returned → rows' : 'rows ✓', 'page', 1200); say('Page rebuilt from image + WAL deltas → rows returned', 'page'); }})); });
+  }
+  // HA: readable secondary serves a read on ep-<id>-ro; after failover, writes go to the promoted secondary
+  function haRead(){
+    flash('cli-api', 700, 'q');
+    send('p-cli-hro', 'q', 450, {onArrive: () => { flash('ep-hro', 600, 'q'); callout('ep-hro', 'read on -ro', 'q', 900);
+      send('p-ep-hro', 'q', 450, {onArrive: () => { flash('pg-sec', 500, 'q'); callout('pg-sec', 'cache miss', 'page', 900);
+        after(400, () => { flash('ps2', 700, 'page'); callout('ps2', 'rebuild page', 'page', 800);
+          send('p-pr-3', 'page', 800, {onArrive: () => { flash('pg-sec', 500, 'page'); callout('pg-sec', 'rows returned ✓', 'page', 1000); }}); }); }}); }});
+  }
+  // HA failover story: titles of the two computes follow the state (null | failed | promoted | replaced)
+  const HA_TEXT = {
+    pg1:    {null: ['Primary compute', 'Postgres · read-write · AZ-a'], failed: ['Failed primary', 'AZ-a'], promoted: ['Failed primary', 'AZ-a'], replaced: ['New secondary', 'standby · replacement']},
+    'pg-sec': {null: ['HA secondary', 'standby · AZ-b'], failed: ['HA secondary', 'standby · AZ-b'], promoted: ['New primary', 'read-write · AZ-b'], replaced: ['New primary', 'read-write · AZ-b']}
+  };
+  function haState(mode){
+    for (const [id, m] of Object.entries(HA_TEXT)) { const n = $(id); if (!n) continue;
+      const [t, s] = m[mode]; n.querySelector('text.t').textContent = t;
+      const sub = n.querySelector('text.s'); if (sub.classList.contains('hl')) sub.dataset.orig = s; else sub.textContent = s; }
+    $('pg1').classList.toggle('down', mode === 'failed' || mode === 'promoted');
+  }
+  function failQuery(){
+    flash('cli-tools', 700, 'q');
+    send('p-cli-1', 'q', 450, {onArrive: () => { flash('ep-rw', 600, 'q');
+      send('p-ep-rw', 'q', 500, {onArrive: () => { callout('ep-rw', 'no primary', 'wal', 1400); say('Connection dropped: the client will retry', 'wal', true); }}); }});
+  }
+  function foCommit(){
+    callout('pg-sec', 'COMMIT', 'wal', 900);
+    send('p-wal-fo', 'wal', 800, {onArrive: () => { flash('sk1'); callout('sk1', 'quorum ✓', 'wal', 900);
+      send('p-ack-fo', 'ack', 700, {onArrive: () => { flash('pg-sec'); callout('pg-sec', 'commit ack ✓', 'wal', 900); }}); }});
+  }
+  // AZ outage: AZ-a takes out the primary and the AZ-a safekeeper; writes commit on AZ-b + AZ-c
+  function azOutage(){
+    ['pg1', 'sk1'].forEach(id => { const n = $(id); n.classList.add('outage', 'shake'); });
+    haState('failed'); callout('pg1', 'AZ-a outage ✗', 'wal', 30000); callout('sk1', 'down ✗', 'wal', 30000);
+    ['p-wal-1','p-wal-2','p-wal-3','p-ack'].forEach(id => $(id).classList.add('gone'));
+    packets.filter(p => /p-wal-|p-ack$/.test(p.path.id)).forEach(p => { p.el.remove(); p.done = true; p.onArrive = null; });
+  }
+  function azWrite(){
+    flash('cli-tools', 700, 'q');
+    send('p-cli-1', 'q', 450, {onArrive: () => { flash('ep-rw', 600, 'q');
+      send('p-ep-fo', 'q', 600, {onArrive: () => { flash('pg-sec', 500, 'q'); callout('pg-sec', 'COMMIT', 'wal', 900); let n = 0;
+        const ok = () => { if (++n === 2) callout('pg-sec', 'quorum b + c ✓', 'wal', 1100); };
+        send('p-wal-b', 'wal', 800, {onArrive: () => { flash('sk2'); callout('sk2', 'ack ✓', 'wal', 900); ok(); }});
+        after(60, () => send('p-wal-c', 'wal', 900, {onArrive: () => { flash('sk3'); callout('sk3', 'ack ✓', 'wal', 900); ok(); }})); }}); }});
+  }
+  function foWrite(){
+    flash('cli-tools', 700, 'q');
+    send('p-cli-1', 'q', 450, {onArrive: () => { flash('ep-rw', 600, 'q'); callout('ep-rw', 'same string', 'q', 1200);
+      send('p-ep-fo', 'q', 600, {onArrive: () => { flash('pg-sec', 500, 'q'); foCommit(); }}); }});
+  }
+  function syncRows(){
+    flash('uc-src', 500, 'lake');
+    send('p-sync-src', 'sync', 500, {onArrive: () => { flash('pipe', 500, 'lake'); callout('pipe', 'streaming changes', 'lake', 900);
+      send('p-sync', 'sync', 700, {onArrive: () => { flash('pg1', 500, 'lake'); callout('pg1', 'apply synced rows', 'lake', 600); after(400, () => commit()); }}); }});
+  }
+  const cdfChange = () => send('p-cdf-1', 'cdf', 600, {onArrive: () => {
+    flash('cdf', 500, 'lake'); cdfBuf++; callout('cdf', `batching ${cdfBuf} change${cdfBuf > 1 ? 's' : ''} · ~15 s`, 'lake', 4000); say(`CDF is batching ${cdfBuf} change${cdfBuf > 1 ? 's' : ''} read from the WAL`, 'lake'); }});
+  function cdfFlush(){
+    if (!cdfBuf) return; const k = cdfBuf; cdfBuf = 0;
+    callout('cdf', 'flush batch → Delta', 'lake', 900);
+    send('p-cdf-2', 'batch', 900, {onArrive: () => { flash('hist', 700, 'lake'); callout('hist', `+${k} rows appended`, 'lake', 1600); say(`Batch appended: +${k} rows with _pg_change_type, _pg_lsn`, 'lake'); }});
+  }
+  function drBurst(){
+    say('Periodic storage replication to the secondary region (RPO in minutes)', 'dr');
+    for (let i = 0; i < 3; i++) after(i * 160, () => send('p-dr', 'dr', 800, {onArrive: () => { flash('sec-data', 500, 'dr'); callout('sec-data', 'replicated ✓ · RPO in minutes', 'dr', 1500); }}));
+  }
+  const secRead = () => send('p-sec-read', 'page', 600, {onArrive: () => flash('sec-pg', 500, 'page')});
+  function rtQuery(){
+    say('SELECT region, SUM(amount) … → Lakehouse//RT reads pages straight from Lakebase storage', 'page');
+    callout('rt', 'SELECT … SUM … GROUP BY', 'page', 1800); callout('ps2', 'snapshot reads', 'page', 1500);
+    for (let i = 0; i < 3; i++) after(i * 150, () => send('p-rt-1', 'page', 1400, {onArrive: () => flash('rt', 500, 'page')}));
+    after(1900, () => send('p-rt-2', 'rt', 500, {onArrive: () => { flash('rt-dash', 600, 'page'); callout('rt-dash', 'fresh, consistent result ✓', 'page', 1500); say('Result from a consistent snapshot: no pipeline, no load on the primary', 'page'); }}));
+  }
+
+  // ---------- sources (shown behind the Sources toggle) ----------
+  const S = {
+    arch: 'Databricks docs: Lakebase architecture',
+    conn: 'Databricks docs: Lakebase connection strings and connection pooling',
+    rr: 'Databricks docs: Read replicas; Manage read replicas (own endpoint, no failover)',
+    ha: 'Databricks docs: High availability; Manage high availability',
+    resil: 'Databricks docs: Lakebase architecture (separated compute and storage)',
+    sync: 'Databricks docs: Serve lakehouse data with synced tables (sync modes, LTAP Direct Writes)',
+    cdf: 'Databricks docs: Lakebase Change Data Feed (Public Preview)',
+    dr: 'Databricks docs: Lakebase disaster recovery (Private Preview)',
+    rt: 'Databricks docs: Lakehouse Real-Time (Lakebase tables, Beta)',
+    l400: 'Databricks docs: Lakebase architecture (WAL replicated to a Paxos quorum across availability zones)',
+    ltap: 'Databricks docs: LTAP architecture; Databricks blog: From monolith to Lakebase to LTAP'
+  };
+
+  // ---------- stages ----------
+  const PH = ['Core', 'Replica', 'Synced tables', 'CDF', 'HA', 'DR', 'LTAP', 'All'];
+  const WRITE = ['p-wal-1','p-wal-2','p-wal-3','p-ack'];
+  const STAGES = [
+    { ph: 0, lv: 1, t: 'Any Postgres client', on: ['p-cli-1','p-cli-2','p-cli-3','p-ep-rw','p-pool'], dur: 8000, src: [S.conn],
+      d: 'SQL tools, drivers, ORMs and the Data API all speak to Lakebase as Postgres. Every connection uses TLS and authenticates with an OAuth token or a Postgres password.',
+      run(){ say('TLS required · OAuth token or Postgres password', 'q', true);
+             after(300, () => { callout('ep-rw', 'TLS ✓ · OAuth', 'q', 7000); callout('pool', 'TLS ✓ · password', 'q', 7000); });
+             after(900, () => clientQuery(0)); after(3000, () => clientQuery(1)); after(5100, () => clientQuery(2)); } },
+    { ph: 0, lv: 1, t: 'Control plane: pooling', on: ['p-cli-1','p-cli-2','p-ep-rw','p-pool'], dur: 9000, src: [S.conn],
+      d: 'The control plane gives each endpoint a direct name and a pooled name ending in -pooler. The pooler is PgBouncer in transaction mode for up to 10,000 clients, and it needs a Postgres password role (no OAuth).',
+      run(){ say('Direct: ep-<id>.database.<region>.cloud.databricks.com · Pooled: ep-<id>-pooler', 'q', true);
+             callout('ep-rw', 'direct', 'q', 4500); callout('pool', 'transaction mode', 'q', 4500);
+             after(1200, () => clientQuery(0)); after(2800, () => clientQuery(1));
+             after(4800, () => { say('A burst of app connections → PgBouncer → a few server sessions', 'q', true); callout('pool', 'many → few sessions', 'q', 3500);
+               for (let k = 0; k < 5; k++) after(k * 180, () => clientQuery(1)); }); } },
+    { ph: 0, lv: 1, t: 'Write path: commit', on: WRITE, dur: 5200, src: [S.arch, S.l400],
+      d: 'One stateless compute handles reads and writes. It streams WAL to three safekeepers, one per availability zone, and a transaction commits once two of them acknowledge it.',
+      run(){ commit(); after(2700, () => commit()); } },
+    { ph: 0, lv: 1, t: 'WAL to pageservers', on: ['p-sk-ps'], dur: 5000, src: [S.arch, S.l400],
+      d: 'Safekeepers stream WAL to the pageservers, which apply it off the commit path. Pageservers cache layers above object storage.',
+      run(){ say('Pageservers ingest WAL into in-memory layers', 'wal'); every(380, 4200, streamWal); } },
+    { ph: 0, lv: 1, t: 'Flush to object storage', on: ['p-layers'], dur: 5600, src: [S.arch, S.ltap],
+      d: 'Pageservers persist layer files (page images plus WAL deltas) to zone-redundant object storage. Writing the data in an open table format (Delta, Iceberg) is planned.',
+      run(){ say('Layer files written to object storage', 'persist');
+             every(650, 4800, flushLayer); } },
+    { ph: 0, lv: 1, t: 'WAL archive', on: ['p-archive'], dur: 4000, src: [S.arch, S.l400],
+      d: 'Safekeepers archive WAL to zone-redundant object storage. That history powers point-in-time restore and branching.',
+      run(){ say('WAL segments archived: the history behind PITR and branching', 'wal'); every(420, 3400, archive); } },
+    { ph: 0, lv: 1, t: 'Read path', on: ['p-cli-1','p-cli-2','p-ep-rw','p-pool','p-pr-1'], dur: 9000, src: [S.arch],
+      d: 'When a query misses the compute’s cache, it asks a pageserver for the page at an LSN. Only pageservers read from object storage.',
+      run(){ clientQuery(0, () => pageRead(1)); after(4400, () => clientQuery(1, () => pageRead(1))); } },
+    { ph: 0, lv: 1, t: 'Core: all flows', quiet: true, on: ['p-cli-1','p-cli-2','p-cli-3','p-ep-rw','p-pool',...WRITE,'p-sk-ps','p-layers','p-archive','p-pr-1'], dur: 9000, src: [S.arch],
+      d: 'Everything in the core at once: queries arrive, the compute writes WAL and reads pages, and storage persists and archives in the background.',
+      run(){ say('Writes, reads and persistence running together', 'q', true);
+             after(800, () => clientQuery(0)); after(5000, () => clientQuery(2));
+             every(2200, 8000, () => commit()); every(500, 8600, streamWal); every(1200, 8600, flushLayer);
+             every(1000, 8600, archive);
+             after(1200, () => pageRead(1)); after(5200, () => pageRead(1)); } },
+
+    { ph: 1, lv: 2, t: 'Add read replicas', on: ['p-ep-r1','p-ep-r2','p-ep-r3'], focus: ['ep-ro'], dur: 7000, src: [S.rr],
+      d: 'Add up to 6 read replicas per branch. Each is a separate compute with its own connection string, on the same storage, so nothing is copied. Unlike HA secondaries, replicas don’t take part in failover.',
+      run(){ say('Each replica gets its own endpoint and connection string · read-only', 'page', true); flash('ep-ro', 1500, 'page'); callout('ep-ro', 'endpoint per replica', 'page', 6000);
+             ['pg3', 'pg4'].forEach(id => $(id).classList.add('later'));
+             callout('pg2', 'ready · no copy', 'page', 1600); flash('pg2', 900, 'page');
+             after(1300, () => { $('pg3').classList.remove('later'); flash('pg3', 900, 'page'); callout('pg3', 'ready · no copy', 'page', 1600); });
+             after(2600, () => { $('pg4').classList.remove('later'); flash('pg4', 900, 'page'); callout('pg4', 'ready · no copy', 'page', 1600); });
+             after(4200, () => say('Up to 6 replicas per branch, all reading the same storage', 'page', true)); } },
+    { ph: 1, lv: 2, t: 'Read scaling', on: [...WRITE,'p-cli-ro','p-ep-r1','p-ep-r2','p-ep-r3','p-pr-r1','p-pr-r2','p-pr-r3'], dur: 10000, src: [S.rr],
+      d: 'Spread read traffic across the replicas to raise throughput. Writes still go only to the primary. Replicas are asynchronous, so their reads are eventually consistent.',
+      run(){ say('Reads fan out across replicas · writes stay on the primary', 'page', true); every(3000, 9000, () => commit());
+             [1, 2, 3, 1, 2, 3].forEach((k, n) => after(600 + n * 1400, () => roQuery(() => pageRead(k + 1), k))); } },
+    { ph: 1, lv: 2, t: 'Workload isolation', on: ['p-cli-1','p-ep-rw','p-cli-ro','p-api-ro','p-ep-r1','p-ep-r2','p-ep-r3','p-pr-r1','p-pr-r2','p-pr-r3',...WRITE], dur: 11000, src: [S.rr],
+      d: 'Give each workload its own replica: app reads, heavy reports and Data API traffic stop competing with each other, and the primary keeps its capacity for writes.',
+      run(){ say('One replica per workload: app reads · reports · Data API', 'page', true);
+             after(400, () => { callout('pg3', 'heavy report', 'page', 4500); for (let n = 0; n < 6; n++) after(n * 350, () => send('p-pr-r2', 'page', 900)); });
+             after(900, () => roQuery(() => pageRead(2), 1)); after(2600, () => roQuery(() => pageRead(4), 3, 'api'));
+             after(4200, () => roQuery(() => pageRead(2), 1)); after(5800, () => roQuery(() => pageRead(4), 3, 'api'));
+             every(2600, 10000, () => commit()); after(6500, () => say('The primary keeps its capacity for writes', 'wal', true)); } },
+    { ph: 1, lv: 2, t: 'Independent sizing', on: ['p-api-ro','p-ep-r3','p-pr-r3','p-ep-r2','p-pr-r2'], dur: 10000, src: [S.rr],
+      d: 'Each replica has its own size and autoscaling range, and replicas support scale to zero: an idle replica uses no compute until a query wakes it.',
+      run(){ say('Each replica sized and scaled on its own', 'page', true);
+             callout('pg2', 'autoscaling', 'page', 9500); callout('pg3', 'larger for reports', 'page', 9500);
+             $('pg4').classList.add('asleep'); callout('pg4', 'scaled to zero', 'page', 3500);
+             after(3800, () => { say('A Data API request wakes the idle replica', 'page', true); roQuery(() => pageRead(4), 3, 'api'); });
+             after(6500, () => send('p-pr-r2', 'page', 900)); } },
+
+    { ph: 2, lv: 3, t: 'Snapshot (Direct Writes)', on: ['p-sync-src','p-snap'], dur: 22000, src: [S.sync],
+      d: 'Snapshot mode copies the whole Unity Catalog table on every sync. With LTAP Direct Writes (optional, off by default) the load goes straight into Lakebase storage instead of through the compute.',
+      run(){
+        $('p-sync').classList.add('gone');
+        say('Snapshot with LTAP Direct Writes: bulk load straight to Lakebase storage', 'lake', true);
+        callout('pipe', 'snapshot · full copy', 'lake', 11500); callout('uc-src', 'full table read', 'lake', 11000);
+        after(800, () => every(600, 9600, () => { flash('uc-src', 500, 'lake');
+          send('p-sync-src', 'sync', 500, {onArrive: () => { flash('pipe', 500, 'lake');
+            send('p-snap', 'sync', 1800, {onArrive: () => { flash('os-layers', 500, 'lake'); callout('os-layers', 'direct write ✓', 'lake', 800); }}); }}); }));
+        after(12500, () => { say('Load finished: the compute was never in the write path', 'lake', true); callout('pipe', 'load finished ✓', 'lake', 6000); });
+      } },
+    { ph: 2, lv: 3, t: 'Triggered', on: ['p-sync-src','p-sync',...WRITE], dur: 14000, src: [S.sync],
+      d: 'Triggered mode runs on a schedule or on demand. Each run applies the changes since the last run as one batch through the primary, then waits.',
+      run(){
+        say('Triggered: one incremental batch per run', 'lake', true);
+        after(1400, () => { flash('uc-src', 600, 'lake'); callout('uc-src', 'changes since last run', 'lake', 1500);
+          send('p-sync-src', 'sbatch', 800, {onArrive: () => { flash('pipe', 800, 'lake'); callout('pipe', 'incremental batch', 'lake', 2000);
+            send('p-sync', 'sbatch', 1200, {onArrive: () => { flash('pg1', 500, 'lake'); callout('pg1', 'apply batch', 'lake', 700); after(800, () => commit()); }}); }}); });
+        after(8000, () => { say('Idle until the next trigger', 'lake', true); callout('pipe', 'idle until next trigger', 'lake', 6000); });
+      } },
+    { ph: 2, lv: 3, t: 'Continuous', on: ['p-sync-src','p-sync',...WRITE], dur: 14000, src: [S.sync],
+      d: 'Continuous mode streams changes from the source steadily, keeping the Postgres table within seconds of Unity Catalog.',
+      run(){ say('Continuous: changes stream in steadily', 'lake', true); after(1000, () => every(2400, 12000, syncRows)); } },
+
+    { ph: 3, lv: 4, t: 'Lakebase CDF', on: [...WRITE,'p-cdf-1','p-cdf-2'], dur: 11000, src: [S.cdf, S.arch],
+      d: 'Lakebase CDF captures every insert, update and delete from the WAL and appends it to lb_<table>_history, a managed Delta table, about every 15 seconds (time compressed here).',
+      run(){ after(800, () => { every(2400, 9000, () => commit()); after(1500, () => every(900, 7400, cdfChange)); after(3800, () => every(3000, 6000, cdfFlush)); }); } },
+
+    { ph: 4, lv: 4.5, t: 'Enable high availability', on: [...WRITE], focus: ['pg-sec'], dur: 8000, src: [S.ha, S.resil],
+      d: 'HA adds 1 to 3 secondary computes in other availability zones, attached to the same storage, so nothing is copied. Writes still go only to the primary. Scale to zero must be off.',
+      run(){ say('HA: 1 primary + 1–3 secondaries across AZs, on shared storage', 'q', true);
+             flash('pg-sec', 900, 'q'); callout('pg-sec', 'standby · same storage', 'q', 7500);
+             after(1200, () => every(2600, 6500, () => commit())); } },
+    { ph: 4, lv: 4.6, t: 'Readable secondaries', on: [...WRITE,'p-cli-hro','p-ep-hro','p-pr-3'], dur: 9500, src: [S.ha],
+      d: 'Optionally, secondaries also serve reads on the primary endpoint’s ep-<id>-ro name. With only one readable secondary, those reads pause during a failover, so two or more are recommended.',
+      run(){ say('Readable secondaries serve reads on ep-<id>-ro', 'page', true);
+             every(3000, 9000, () => commit()); after(800, haRead); after(4800, haRead); } },
+    { ph: 4, lv: 4.6, ha: 'failed', t: 'Compute failure', on: ['p-cli-1','p-ep-rw'], focus: ['pg1','pg-sec'], dur: 8000, src: [S.ha, S.resil],
+      d: 'Scenario 1, a compute failure: the primary’s VM crashes. Open connections drop and writes pause. Committed transactions are safe, because they already live in the shared storage. (A whole-AZ outage is simulated at the end of this phase.)',
+      run(){ callout('pg1', 'compute failure ✗', 'wal', 8000); say('Primary lost: its compute crashed', 'wal', true);
+             after(1500, () => failQuery()); after(4200, () => failQuery());
+             after(3000, () => { say('Committed data is safe in shared storage (RPO = 0)', 'wal', true); callout('sk1', 'WAL safe ✓', 'wal', 2500); callout('sk2', 'WAL safe ✓', 'wal', 2500); callout('sk3', 'WAL safe ✓', 'wal', 2500); }); } },
+    { ph: 4, lv: 4.6, ha: 'failed', t: 'Secondary promoted', on: ['p-ep-fo'], focus: ['pg1','pg-sec','ep-rw'], dur: 8000, src: [S.ha, S.resil],
+      d: 'Lakebase monitors the primary’s health and fails over automatically. A secondary in another zone is promoted to primary, and the read-write endpoint now routes to it. No data moves, so failover is fast.',
+      run(){ say('Health checks detect the failure → automatic failover', 'dr', true); callout('pg-sec', 'promoting…', 'dr', 1800);
+             after(1800, () => { haState('promoted'); flash('pg-sec', 900, 'dr'); callout('pg-sec', 'promoted → primary ✓', 'dr', 2500); callout('pg1', 'failed · out of service', 'wal', 6000); });
+             after(3200, () => { say('The R/W endpoint now routes to the new primary in AZ-b', 'dr', true); callout('ep-rw', 'routes to AZ-b', 'dr', 4000);
+               send('p-ep-fo', 'q', 900, {onArrive: () => flash('pg-sec', 500, 'dr')}); }); } },
+    { ph: 4, lv: 4.6, ha: 'promoted', t: 'Reconnect and resume', on: ['p-cli-1','p-ep-fo','p-wal-fo','p-ack-fo'], focus: ['pg1'], dur: 10000, src: [S.ha],
+      d: 'Applications reconnect with the same connection string and retry. Writes resume on the new primary, still committed by a 2-of-3 safekeeper quorum. HA covers compute and AZ failures; DR covers region failures.',
+      run(){ say('Same connection string · clients reconnect and retry · writes resume', 'q', true);
+             after(800, foWrite); after(3800, foWrite); after(6800, foWrite); } },
+    { ph: 4, lv: 4.6, ha: 'replaced', t: 'Replacement secondary', on: ['p-wal-fo','p-ack-fo'], focus: ['pg1'], dur: 8000, src: [S.ha],
+      d: 'Lakebase brings up a replacement secondary, so the endpoint is highly available again. Until it is ready, read capacity on ep-<id>-ro is lower.',
+      run(){ say('A replacement secondary restores HA', 'q', true); flash('pg1', 900, 'q'); callout('pg1', 'replacement ready ✓', 'q', 4000);
+             after(1500, () => every(2600, 6000, foCommit)); } },
+
+    { ph: 4, lv: 4.6, t: 'AZ outage simulation', on: [...WRITE,'p-cli-1','p-ep-rw','p-ep-fo','p-wal-b','p-wal-c'], focus: ['pg1','pg-sec'], dur: 19000, src: [S.ha, S.resil],
+      d: 'Scenario 2, an AZ outage, end to end. Writes run normally, then zone AZ-a goes down, taking the primary and one safekeeper with it. Lakebase promotes the AZ-b secondary, and writes resume on the AZ-b and AZ-c quorum.',
+      run(){
+        ['p-ep-fo','p-wal-b','p-wal-c'].forEach(id => $(id).classList.add('gone'));
+        say('Normal operation: writes commit on the AZ-a primary', 'q', true);
+        every(1700, 3400, () => commit());
+        after(4000, () => { azOutage(); say('AZ-a outage: the primary and the AZ-a safekeeper are lost', 'wal', true); });
+        after(5000, () => failQuery());
+        after(7200, () => { say('Health checks detect it → automatic failover to AZ-b', 'dr', true); callout('pg-sec', 'promoting…', 'dr', 1600); });
+        after(8800, () => { haState('promoted'); flash('pg-sec', 900, 'dr'); callout('pg-sec', 'promoted ✓', 'dr', 1500);
+          $('p-ep-rw').classList.add('gone'); $('p-ep-fo').classList.remove('gone'); callout('ep-rw', 'routes to AZ-b', 'dr', 2500); });
+        after(10500, () => { ['p-wal-b','p-wal-c'].forEach(id => $(id).classList.remove('gone'));
+          say('Writes resume: 2-of-3 quorum on the AZ-b and AZ-c safekeepers (RPO = 0)', 'wal', true); every(2100, 8000, azWrite); });
+      } },
+
+    { ph: 5, lv: 5, t: 'Replication', on: [...WRITE,'p-dr'], dur: 9500, src: [S.dr],
+      d: 'Managed DR protects against a region failure (HA covers AZ failures). It replicates committed data to another region at the storage layer, so the secondary compute stays idle with no standby cost.',
+      run(){ callout('sec-pg', 'no standby compute', 'dr', 9000);
+             after(800, () => { every(2400, 8000, () => commit()); after(1000, () => every(2400, 7000, drBurst)); }); } },
+    { ph: 5, lv: 5, fo: true, t: 'Region failover', on: ['p-sec-read'], focus: ['pipe','cdf'], dur: 8500, src: [S.dr],
+      d: 'A project admin triggers failover. The secondary becomes primary with a new connection string. Synced tables and CDF pipelines stop and must be set up again.',
+      run(){ say('Secondary promoted to primary · new connection string', 'dr', true); callout('sec-pg', 'promoted to primary ✓', 'dr', 7500);
+             after(2500, () => { callout('pipe', 'stopped · reconfigure', 'dr', 6000); callout('cdf', 'stopped · reconfigure', 'dr', 6000); });
+             after(2500, () => say('Synced tables and CDF stopped · CDF Delta tables are not replicated', 'dr', true));
+             after(1200, () => every(1100, 6400, secRead)); } },
+
+    { ph: 6, lv: 6, t: 'Analytics on live data', on: [...WRITE,'p-sk-ps','p-rt-1','p-rt-2'], dur: 13000, src: [S.rt, S.ltap],
+      d: 'Lakehouse//RT (Beta) queries Lakebase tables by reading Lakebase storage directly at a consistent snapshot, on its own compute. No pipeline, no second copy, no load on the application.',
+      run(){ every(3000, 12000, () => commit()); every(700, 12000, streamWal);
+             after(1500, () => every(4000, 11000, rtQuery)); } },
+
+    { ph: 7, lv: 6, t: 'All in motion', quiet: true, on: 'ALL', dur: 12000, src: ['All sources above'],
+      d: 'One storage layer serves the primary and the replica, feeds the lakehouse in both directions, backs real-time analytics, and replicates to another region.',
+      run(){ say('All flows: one storage layer, many consumers', 'q', true);
+             after(600, () => clientQuery(1)); every(3000, 11000, () => commit()); every(900, 11500, streamWal);
+             every(2000, 11000, flushLayer); every(2000, 11000, archive);
+             after(2000, () => pageRead(2)); after(7000, () => pageRead(1));
+             after(2500, syncRows); after(1000, () => every(1500, 10000, cdfChange)); after(4000, () => every(4000, 8000, cdfFlush));
+             after(3000, () => every(5000, 9000, drBurst)); after(5000, rtQuery); } }
+  ];
+
+  // ---------- nav: phase pills + steps of the current phase ----------
+  const ALL_FLOWS = [...document.querySelectorAll('.flow')].map(p => p.id).filter(id => !['p-sec-read','p-snap','p-ep-fo','p-wal-fo','p-ack-fo','p-wal-b','p-wal-c'].includes(id));
+  PH.forEach((name, k) => {
+    const b = document.createElement('button'); b.textContent = name === 'All' ? name : (k + 1) + ' · ' + name;
+    b.onclick = () => go(STAGES.findIndex(s => s.ph === k)); $('phases').appendChild(b);
+  });
+
+  function renderNav(){
+    const s = STAGES[stageIdx];
+    [...$('phases').children].forEach((b, k) => b.classList.toggle('cur', k === s.ph));
+    $('phname').textContent = 'Steps in ' + PH[s.ph];
+    const ul = $('steps'); ul.innerHTML = '';
+    STAGES.forEach((st, i) => { if (st.ph !== s.ph) return;
+      const li = document.createElement('li'); li.innerHTML = `<b>${i + 1}</b><span>${st.t}</span>`;
+      if (i === stageIdx) li.className = 'cur'; li.onclick = () => go(i); ul.appendChild(li); });
+  }
+
+  function applyLevel(lv){
+    document.querySelectorAll('.reveal, .zone').forEach(g => g.classList.toggle('shown', +g.dataset.level <= lv));
+  }
+  function setFailover(on){
+    $('core').classList.toggle('down', on);
+    $('sec-pg').classList.toggle('active', on);
+    $('sec-pg-sub').textContent = on ? 'promoted to primary (R/W)' : 'idle until failover';
+  }
+  // nodes touched by the active flows stay bright; the rest fade back
+  function focusNodes(on, extra){
+    const act = new Set(extra || []);
+    on.forEach(id => { const p = $(id); (p.dataset.from + ' ' + p.dataset.to).split(' ').forEach(n => n && act.add(n)); });
+    document.querySelectorAll('.node').forEach(n => n.classList.toggle('dim', !act.has(n.id)));
+  }
+  function legendFor(on){
+    const used = new Set(on.map(id => [...$(id).classList].find(c => c in LEGEND || c === 'ack')).map(c => c === 'ack' ? 'wal' : c));
+    $('legend').innerHTML = Object.keys(LEGEND).filter(k => used.has(k)).map(k => `<span style="--c:${COLOR[k]}">${LEGEND[k]}</span>`).join('');
+  }
+
+  function go(i){
+    stageIdx = (i + STAGES.length) % STAGES.length; const s = STAGES[stageIdx];
+    timers = []; packets.forEach(p => p.el.remove()); packets = []; cdfBuf = 0;
+    document.querySelectorAll('.flash').forEach(n => n.classList.remove('flash'));
+    document.querySelectorAll('.gone').forEach(n => n.classList.remove('gone'));
+    document.querySelectorAll('.node').forEach(n => { n._tok = (n._tok || 0) + 1; clearCallout(n); });
+    applyLevel(s.lv); setFailover(!!s.fo); haState(s.ha || null);
+    document.querySelectorAll('.outage, .shake, .asleep, .later').forEach(n => n.classList.remove('outage', 'shake', 'asleep', 'later'));
+    const on = s.on === 'ALL' ? ALL_FLOWS : s.on;
+    document.querySelectorAll('.flow').forEach(p => p.classList.toggle('on', on.includes(p.id)));
+    focusNodes(on, s.focus); legendFor(on);
+    $('captext').textContent = '';
+    $('stepk').textContent = `${PH[s.ph].toUpperCase()} · STEP ${stageIdx + 1} OF ${STAGES.length}`;
+    $('steph').textContent = s.t; $('stepp').textContent = s.d;
+    $('srclist').innerHTML = s.src.map(x => `<li>${x}</li>`).join('');
+    ['steph','stepp'].forEach(id => { const n = $(id); n.classList.remove('enter'); void n.offsetWidth; n.classList.add('enter'); });
+    renderNav();
+    stageStart = simT; stageDur = s.dur; s.run();
+    after(s.dur, () => { if (auto) go(stageIdx + 1); else timers = []; });
+  }
+
+  // ---------- controls ----------
+  const setPlay = v => { playing = v; $('play').textContent = v ? '❚❚ Pause' : '▶ Play'; };
+  $('play').onclick = () => setPlay(!playing);
+  $('next').onclick = () => go(stageIdx + 1);
+  $('prev').onclick = () => go(stageIdx - 1);
+  $('speed').onchange = e => speed = parseFloat(e.target.value);
+  $('auto').onclick = () => { auto = !auto; $('auto').textContent = 'Auto: ' + (auto ? 'on' : 'off'); if (auto && !timers.length) go(stageIdx + 1); };
+  const root = document.documentElement;
+  const showTheme = () => $('theme').textContent = root.dataset.theme === 'dark' ? 'Light' : 'Dark';
+  const toggleTheme = () => { root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+    try { localStorage.setItem('lb-theme', root.dataset.theme); } catch (e) {} showTheme(); };
+  $('theme').onclick = toggleTheme; showTheme();
+  addEventListener('keydown', e => {
+    if (e.key === 't' || e.key === 'T') toggleTheme();
+    else if (e.code === 'Space') { e.preventDefault(); setPlay(!playing); }
+    else if (e.key === 'ArrowRight') go(stageIdx + 1);
+    else if (e.key === 'ArrowLeft') go(stageIdx - 1);
+  });
+
+  go(0); requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
